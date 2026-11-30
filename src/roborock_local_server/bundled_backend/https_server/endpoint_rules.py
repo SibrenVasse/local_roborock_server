@@ -7,9 +7,17 @@ import re
 import time
 from typing import Any, Callable, Sequence
 
-from shared.constants import DEFAULT_HOME_NAME, DEFAULT_PRODUCT_SCHEMA, DEFAULT_TIMEZONE, MODEL_PRODUCT_ID_OVERRIDES
+from shared.constants import DEFAULT_HOME_NAME, DEFAULT_PRODUCT_SCHEMA, MODEL_PRODUCT_ID_OVERRIDES
 from shared.context import ServerContext
-from shared.data_helpers import as_bool, as_int, default_home_id, default_product_name, get_value, stable_int
+from shared.data_helpers import (
+    as_bool,
+    as_int,
+    default_home_id,
+    default_product_name,
+    default_timezone,
+    get_value,
+    stable_int,
+)
 from shared.http_helpers import wrap_response
 from shared.inventory_io import WEB_API_INVENTORY_FILE, load_inventory, write_inventory
 
@@ -124,11 +132,11 @@ from .routes.user.devices.jobs import build_create as _build_create_schedule
 from .routes.user.devices.jobs import build_delete as _build_delete_schedule
 from .routes.user.devices.jobs import build_update as _build_update_schedule
 from .routes.user.devices.jobs import match as _match_get_schedules
-from .routes.user.devices.last_known import build as _build_last_known
-from .routes.user.devices.last_known import match as _match_last_known
 from .routes.user.devices.jobs import match_create as _match_create_schedule
 from .routes.user.devices.jobs import match_delete as _match_delete_schedule
 from .routes.user.devices.jobs import match_update as _match_update_schedule
+from .routes.user.devices.last_known import build as _build_last_known
+from .routes.user.devices.last_known import match as _match_last_known
 from .routes.user.devices.newadd import build as _build_add_device
 from .routes.user.devices.newadd import match as _match_add_device
 from .routes.user.homes.item import build as _build_get_home_data
@@ -308,6 +316,7 @@ def _normalize_devices(
     connected_ids = runtime_connected_ids or set()
     products_by_id: dict[str, dict[str, Any]] = {}
     devices: list[dict[str, Any]] = []
+    fallback_timezone = default_timezone(ctx)
     for index, raw in enumerate(devices_raw):
         raw_item = raw if isinstance(raw, dict) else {}
         fallback_duid = ctx.duid if index == 0 else f"{ctx.duid}_{index + 1}"
@@ -325,7 +334,7 @@ def _normalize_devices(
         model = str(get_value(raw_item, "model", default="roborock.vacuum.a117"))
         category = str(get_value(raw_item, "category", default="robot.vacuum.cleaner"))
         product_name = str(get_value(raw_item, "product_name", "productName", default=default_product_name(model)))
-        timezone = str(get_value(raw_item, "timezone", "timeZoneId", "time_zone_id", default=DEFAULT_TIMEZONE))
+        timezone = str(get_value(raw_item, "timezone", "timeZoneId", "time_zone_id", default=fallback_timezone))
         room_id_value = get_value(raw_item, "room_id", "roomId")
         room_id = as_int(room_id_value, 0) if room_id_value is not None else None
         runtime_online = _runtime_online_for_device(
@@ -617,10 +626,10 @@ def default_endpoint_rules() -> Sequence[EndpointRule]:
         EndpointRule("get_device", _match_get_device, _build_get_device),
         EndpointRule("get_device_extra", _match_get_device_extra, _build_get_device_extra),
         EndpointRule("get_schedules", _match_get_schedules, _build_get_schedules),
-        EndpointRule("get_device_last_known", _match_last_known, _build_last_known),
         EndpointRule("create_schedule", _match_create_schedule, _build_create_schedule),
         EndpointRule("update_schedule", _match_update_schedule, _build_update_schedule),
         EndpointRule("delete_schedule", _match_delete_schedule, _build_delete_schedule),
+        EndpointRule("get_device_last_known", _match_last_known, _build_last_known),
         EndpointRule("post_app_info", _match_post_app_info, _build_post_app_info),
         EndpointRule("get_inbox_latest", _match_get_inbox_latest, _build_get_inbox_latest),
         EndpointRule("get_products_v4", _match_get_products_v4, _build_get_products_v4),
