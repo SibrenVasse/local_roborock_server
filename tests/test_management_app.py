@@ -270,7 +270,7 @@ def test_submit_setup_cloudflare_actalis_requires_eab(tmp_path: Path) -> None:
 
 def test_submit_setup_cloudflare_sslcom_requires_eab(tmp_path: Path) -> None:
     config_file = tmp_path / "config.toml"
-    client = TestClient(create_management_app(config_file=config_file))
+    client = _client(create_management_app(config_file=config_file, setup_token=_TOKEN))
     payload = dict(
         _VALID_PAYLOAD,
         tls_mode="cloudflare_acme",
@@ -288,7 +288,7 @@ def test_submit_setup_cloudflare_sslcom_requires_eab(tmp_path: Path) -> None:
 
 def test_submit_setup_cloudflare_letsencrypt_needs_no_eab(tmp_path: Path) -> None:
     config_file = tmp_path / "config.toml"
-    client = TestClient(create_management_app(config_file=config_file))
+    client = _client(create_management_app(config_file=config_file, setup_token=_TOKEN))
     payload = dict(
         _VALID_PAYLOAD,
         tls_mode="cloudflare_acme",
