@@ -688,13 +688,13 @@ class MqttTlsProxy:
             if direction != "c2b" or topic != self._get_conn_device_topic(conn_id):
                 return
             self._note_robot_online(conn_id, duid)
-            if proto_value == 203:
-                self.snapshot_store.record_firmware_version(duid, payload_utf8)
             # B01 robots (Q7, Q10) use other dps keys; their 121 is not the V1 state.
             if decoded_entry.get("version") == "B01":
                 return
             if proto_value == 301:
                 self.snapshot_store.record_map(duid, payload_bytes)
+            elif proto_value == 203:
+                self.snapshot_store.record_firmware_version(duid, payload_utf8)
             elif proto_value == 102:
                 response_to = decoded_entry.get("response_to")
                 if isinstance(response_to, dict):
