@@ -8,9 +8,9 @@ from roborock_local_server.activity_log import read_recent_activity
 from roborock_local_server.config import load_config, resolve_paths
 from roborock_local_server.server import ReleaseSupervisor
 
-QREVO = "fakeqrevoduid0000000000"
-QREVO_DID = "1103829226788"
-S7 = "1OVJHS7cL6XxkYkoOGr2Hw"
+QREVO = "AAAAAAAAAAAAAAAAAAAAAA"
+QREVO_DID = "1100000000000"
+S7 = "BBBBBBBBBBBBBBBBBBBBBB"
 
 
 def _write_jsonl(path: Path, entries: list[dict]) -> None:

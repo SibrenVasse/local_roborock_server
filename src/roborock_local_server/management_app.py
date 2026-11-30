@@ -17,7 +17,10 @@ import os
 from pathlib import Path
 import secrets
 from textwrap import dedent
+import threading
+import tomllib
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -37,6 +40,7 @@ from .env_config import ENV_PREFIX
 from .web_theme import HEAD_ASSETS, NAV_HTML, SCRIPT_ASSETS, register_theme_routes
 
 DEFAULT_BOOTSTRAP_HTTPS_PORT = 555
+_CONFIG_WRITE_LOCK = threading.Lock()
 _ENV_HTTPS_PORT = "ROBOROCK_SERVER_HTTPS_PORT"
 
 
@@ -185,8 +189,20 @@ def complete_admin_section(
             "",
         ]
     )
-    with config_file.open("a", encoding="utf-8") as handle:
-        handle.write(admin_block)
+    with _CONFIG_WRITE_LOCK:
+        existing = config_file.read_bytes().decode("utf-8")
+        if "admin" in tomllib.loads(existing):
+            raise ValueError("config.toml already has an [admin] section.")
+        newline = "\r\n" if "\r\n" in existing else "\n"
+        new_text = existing + admin_block.replace("\n", newline)
+        tmp_path = config_file.with_name(f"{config_file.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(new_text)
+            os.replace(tmp_path, config_file)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _status_html() -> str:
@@ -210,6 +226,32 @@ def _status_html() -> str:
               <h4 class="header rls-heading">Setup is complete</h4>
               <p>The stack is restarting into the full dashboard at this same address - reload in a few
               seconds.</p>
+            </div>
+            """
+        )
+        + SCRIPT_ASSETS
+        + "\n</body></html>\n"
+    )
+
+
+def _invalid_admin_html() -> str:
+    return (
+        dedent(
+            """\
+            <!doctype html><html><head><meta charset="utf-8">
+            <title>Roborock Local Server</title>
+            """
+        )
+        + HEAD_ASSETS
+        + "</head><body>\n"
+        + NAV_HTML
+        + dedent(
+            """\
+            <div class="container">
+              <h4 class="header rls-heading">config.toml needs attention</h4>
+              <p>config.toml has an [admin] section that fails validation (for example a session_secret
+              shorter than 24 characters). The setup wizard never modifies an existing [admin] section.
+              Fix it by hand and restart the container.</p>
             </div>
             """
         )
@@ -253,9 +295,11 @@ _WIZARD_SCRIPT_SUBMIT_COMMON = dedent(
         return;
       }
 
+      const setupToken = data.setup_token || "";
+      delete data.setup_token;
       const response = await fetch("/admin/api/setup", {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
+        headers: {"Content-Type": "application/json", "X-Setup-Token": setupToken},
         body: JSON.stringify(data),
       });
       const payload = await response.json().catch(() => ({error: "Invalid response"}));
@@ -447,6 +491,15 @@ def _setup_wizard_html(prefill: Mapping[str, str] | None = None) -> str:
             """\
 
 
+              <h5 class="header rls-heading">Setup Token</h5>
+              <div class="row">
+                <div class="input-field col s12">
+                  <input id="setup_token" name="setup_token" type="password" autocomplete="off" required>
+                  <label for="setup_token">Setup token (printed in the container log)</label>
+                </div>
+              </div>
+              <div class="divider"></div>
+
               <h5 class="header rls-heading">Admin Access</h5>
               <div class="row">
                 <div class="input-field col s6">
@@ -545,6 +598,15 @@ def _admin_only_wizard_html() -> str:
             <p class="rls-muted">Network, broker, and certificate settings are already set (from environment
             variables). Just add admin credentials to finish setup.</p>
             <form id="setup">
+              <h5 class="header rls-heading">Setup Token</h5>
+              <div class="row">
+                <div class="input-field col s12">
+                  <input id="setup_token" name="setup_token" type="password" autocomplete="off" required>
+                  <label for="setup_token">Setup token (printed in the container log)</label>
+                </div>
+              </div>
+              <div class="divider"></div>
+
               <h5 class="header rls-heading">Admin Access</h5>
               <div class="row">
                 <div class="input-field col s6">
@@ -593,12 +655,30 @@ def _admin_only_wizard_html() -> str:
     )
 
 
+def _origin_matches_host(request: Request) -> bool:
+    """False for a browser request whose Origin is not this server's own Host."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    host = request.headers.get("host", "")
+    return urlsplit(origin).netloc.lower() == host.lower() and bool(host)
+
+
 def create_management_app(
     *,
     config_file: Path,
     on_configured: Callable[[], None] | None = None,
+    setup_token: str | None = None,
 ) -> FastAPI:
+    """Bootstrap app. POST /admin/api/setup needs the one-time setup_token.
+
+    The token is generated per process when not given; the caller logs it
+    (see server.py) so only someone who can read the container log can finish
+    setup. The POST must also be application/json from the same origin.
+    """
+    expected_token = setup_token or secrets.token_urlsafe(24)
     app = FastAPI(title="Roborock Local Server Setup", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.setup_token = expected_token
     register_theme_routes(app)
 
     @app.get("/", response_class=HTMLResponse)
@@ -607,6 +687,8 @@ def create_management_app(
         status = diagnose_config(config_file)
         if status == "ok":
             return HTMLResponse(_status_html())
+        if status == "invalid_admin":
+            return HTMLResponse(_invalid_admin_html(), status_code=409)
         if status == "missing_admin":
             return HTMLResponse(_admin_only_wizard_html())
         return HTMLResponse(_setup_wizard_html(prefill=_wizard_prefill_from_env(os.environ)))
@@ -617,9 +699,22 @@ def create_management_app(
 
     @app.post("/admin/api/setup")
     async def submit_setup(request: Request) -> JSONResponse:
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
+        if not _origin_matches_host(request):
+            return JSONResponse({"error": "Cross-origin requests are not allowed."}, status_code=403)
+        supplied_token = request.headers.get("x-setup-token", "")
+        if not secrets.compare_digest(supplied_token.encode("utf-8"), expected_token.encode("utf-8")):
+            return JSONResponse({"error": "Invalid or missing setup token."}, status_code=403)
         status = diagnose_config(config_file)
         if status == "ok":
             return JSONResponse({"error": "Already configured."}, status_code=409)
+        if status == "invalid_admin":
+            return JSONResponse(
+                {"error": "config.toml has an [admin] section that fails validation. Fix it by hand."},
+                status_code=409,
+            )
 
         try:
             raw_body = await request.body()
@@ -638,7 +733,8 @@ def create_management_app(
                 result_config_file = config_file
             else:
                 answers = _answers_from_payload(body)
-                result_config_file = write_config_setup(config_file=config_file, answers=answers).config_file
+                with _CONFIG_WRITE_LOCK:
+                    result_config_file = write_config_setup(config_file=config_file, answers=answers).config_file
         except (ValueError, FileExistsError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         if on_configured is not None:

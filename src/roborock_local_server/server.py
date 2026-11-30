@@ -485,7 +485,11 @@ class ReleaseSupervisor:
         # backups, including when the user lowers the configured limits.
         zone_ranges_store = self._init_zone_ranges_store()
         self.loggers = self._setup_loggers()
-        for path in (self.paths.http_jsonl_path, self.paths.mqtt_jsonl_path):
+        for path in (
+            self.paths.http_jsonl_path,
+            self.paths.mqtt_jsonl_path,
+            self.paths.mitm_activity_jsonl_path,
+        ):
             configure_jsonl_logging(
                 path, max_bytes=self.config.logging.max_bytes,
                 backup_count=self.config.logging.backup_count,
@@ -2581,6 +2585,7 @@ async def _run_setup_wizard_only(*, config_file: Path) -> int:
         config_file,
         port,
     )
+    logger.warning("Setup token: %s (paste it into the setup wizard)", app.state.setup_token)
 
     def request_shutdown() -> None:
         stop_event.set()
