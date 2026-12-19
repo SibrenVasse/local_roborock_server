@@ -62,6 +62,7 @@ nav:
     - Firmware Updates: firmware_updates.md
   - Reference:
     - Log Retention: logging.md
+    - Prometheus Metrics: metrics.md
     - Last-Known State: last_known_state.md
     - Known Limitations: known_limitations.md
     - Schedule Support (Experimental): schedules.md
@@ -70,5 +71,6 @@ nav:
     - Compatibility Report Details: compatibility_reports.md
     - Reverse Proxy: reverse_proxy.md
     - Custom MQTT: custom_mqtt.md
+    - Q7 (B01) Robots: q7_b01.md
     - Custom Certificate Management: custom_cert_management.md
     - Technical Writeup: technical_writeup.md
