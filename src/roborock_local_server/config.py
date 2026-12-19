@@ -541,6 +541,8 @@ def load_config(path: str | Path) -> AppConfig:
     network_config, broker_config, storage_config, tls_config = _load_network_broker_storage_tls(parsed)
     turn_config = _load_turn(parsed)
     admin_config = _load_admin(parsed)
+    ota_config = _load_ota(parsed)
+    metrics_config = _load_metrics(parsed)
     return AppConfig(
         network=network_config,
         logging=_load_logging(parsed),
@@ -550,8 +552,8 @@ def load_config(path: str | Path) -> AppConfig:
         admin=admin_config,
         turn=turn_config,
         matter=_load_matter(parsed),
-        ota=_load_ota(parsed),
-        metrics=_load_metrics(parsed),
+        ota=ota_config,
+        metrics=metrics_config,
     )
 
 
@@ -573,6 +575,8 @@ def diagnose_config(path: str | Path) -> str:
         _load_network_broker_storage_tls(parsed)
         _load_logging(parsed)
         _load_turn(parsed)
+        _load_ota(parsed)
+        _load_metrics(parsed)
     except ValueError:
         return "invalid"
     try:
