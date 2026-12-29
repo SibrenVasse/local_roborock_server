@@ -127,11 +127,76 @@ def test_the_app_polls_the_local_status_during_an_install(tmp_path, monkeypatch)
     installer._robot_state("robot", "idle", 0)  # an idle robot mid-install must not look like success
     assert installer.live_status("robot")["status"] == "INSTALLING"
 
+    # Older path-form callers keep their original response. Android 4.74.08 uses the
+    # batch form even for one device and expects its per-device payload to be nested.
+    path_route, path_body = asyncio.run(ask("/ota/firmware/robot/upgrade/status"))
+    assert path_route == "ota_firmware_status_local"
+    assert path_body["result"] == {
+        "status": "INSTALLING",
+        "progress": "100",
+        "errCode": 0,
+        "errMsg": "",
+    }
+
     route, body = asyncio.run(ask("/ota/firmware/upgrade/status", {"duids": ["robot"]}))
-    assert body["result"] == [{"duid": "robot", "status": "INSTALLING", "progress": "100", "errCode": 0, "errMsg": ""}]
+    assert route == "ota_firmware_status_local"
+    assert body["result"] == [
+        {
+            "duid": "robot",
+            "status": "INSTALLING",
+            "progress": "100",
+            "errCode": 0,
+            "errMsg": "",
+            "upgradeStatusResponse": {
+                "status": "INSTALLING",
+                "progress": "100",
+                "errCode": "0",
+                "errMsg": "",
+            },
+        }
+    ]
 
     installer._set_live("robot", "FAILED", err_msg="The robot did not finish", err_code=1)
     assert installer.live_status("robot")["errMsg"] == "The robot did not finish"
+
+
+def test_android_batch_status_response_covers_synthetic_ota_phases(
+    tmp_path, monkeypatch
+) -> None:
+    supervisor = _supervisor(tmp_path, monkeypatch, enable=True)
+    installer = supervisor.ota_installer
+
+    async def ask():
+        return await supervisor._firmware_ota_response(
+            "/ota/firmware/upgrade/status", "GET", {"duids": ["robot"]}
+        )
+
+    cases = (
+        ("START", "", 0, ""),
+        ("DOWNLOADING", "42", 0, ""),
+        ("INSTALLING", "100", 0, ""),
+        ("IDLE", "100", 0, ""),
+        ("FAILED", "", 1, "synthetic failure"),
+    )
+    for status, progress, err_code, err_msg in cases:
+        installer._set_live("robot", status, progress, err_msg, err_code)
+        route, body = asyncio.run(ask())
+        assert route == "ota_firmware_status_local"
+        assert body["result"] == [
+            {
+                "duid": "robot",
+                "status": status,
+                "progress": progress,
+                "errCode": err_code,
+                "errMsg": err_msg,
+                "upgradeStatusResponse": {
+                    "status": status,
+                    "progress": progress,
+                    "errCode": str(err_code),
+                    "errMsg": err_msg,
+                },
+            }
+        ]
 
 
 def test_a_finished_install_reports_idle_and_a_failed_one_reports_the_reason(tmp_path, monkeypatch) -> None:

@@ -754,7 +754,7 @@ class ReleaseSupervisor:
         )
 
     def _local_ota_status(self, clean_path: str, duids: str) -> Any:
-        """The status of an install this server is running, in the shape the app reads, or None to ask the cloud."""
+        """The status of a local install, or None to ask the cloud."""
         by_path = self._OTA_STATUS_PATH.match(clean_path)
         if by_path is not None:
             return self.ota_installer.live_status(by_path.group(1))
@@ -763,7 +763,20 @@ class ReleaseSupervisor:
             for duid in [part for part in duids.split(",") if part]:
                 status = self.ota_installer.live_status(duid)
                 if status is not None:
-                    rows.append({"duid": duid, **status})
+                    # The current RN screen reads the nested object; keep the flat
+                    # fields for clients that already consume this batch response.
+                    rows.append(
+                        {
+                            "duid": duid,
+                            **status,
+                            "upgradeStatusResponse": {
+                                "status": str(status["status"]),
+                                "progress": str(status["progress"]),
+                                "errCode": str(status["errCode"]),
+                                "errMsg": str(status["errMsg"]),
+                            },
+                        }
+                    )
             return rows or None
         return None
 
