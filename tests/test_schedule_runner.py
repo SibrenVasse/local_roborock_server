@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import roborock_local_server.backend  # noqa: F401  (puts the bundled `shared` package on sys.path)
-from shared import schedule_runner as sr
+from shared import schedule_runner as sr, timer_rpc
 from shared.routine_runner import RoutineExecutionError
 
 NEW_YORK = "America/New_York"
@@ -161,6 +161,80 @@ def test_tick_does_not_fire_twice_or_when_disabled(tmp_path, monkeypatch):
     runner.tick(_utc(2026, 9, 28, 15, 0, 25))
     runner.tick(_utc(2026, 9, 28, 15, 0, 45) + timedelta(minutes=5))
     assert len(fake.started) == 1
+
+
+def _save_timer(ctx, monkeypatch, cron, when):
+    ctx.timezone = "Europe/Amsterdam"
+    monkeypatch.setattr(timer_rpc, "datetime", SimpleNamespace(now=lambda zone: when.astimezone(zone)))
+    params = [["42", [cron, ["start_clean", {"segments": "1", "repeat": 1}]]]]
+    assert timer_rpc.handle_timer_request(ctx, "duid-1", "set_timer", params) == ["ok"]
+
+
+def test_one_time_timer_survives_restart_and_is_consumed_once(tmp_path, monkeypatch):
+    _, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
+    # Amsterdam midnight on Jan 1 is still Dec 31 UTC.
+    saved_at = _utc(2026, 12, 31, 22, 30)
+    due = _utc(2026, 12, 31, 23)
+    _save_timer(ctx, monkeypatch, "0 0 1 1 *", saved_at)
+    job = sr.load_inventory(ctx)["schedules"]["duid-1"][0]
+    assert sr.next_fire_time_utc(job, now=saved_at) == due
+
+    restarted = sr.ScheduleRunner(ctx)
+    restarted.tick(due - timedelta(seconds=10))
+    restarted.tick(due + timedelta(seconds=5))
+    assert len(fake.started) == 1
+    saved = sr.load_inventory(ctx)
+    assert saved["schedule_occurrences"]["duid-1"]["42"] == int(due.timestamp())
+    assert saved["schedules"]["duid-1"][0]["enabled"] is False
+    following = due.replace(year=2027)
+    restarted = sr.ScheduleRunner(ctx)
+    restarted.tick(following - timedelta(seconds=10))
+    assert restarted.tick(following + timedelta(seconds=5)) == []
+    assert len(fake.started) == 1
+
+
+def test_missed_one_time_timer_never_rolls_to_another_year(tmp_path, monkeypatch):
+    _, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
+    due = _utc(2026, 12, 31, 7)
+    _save_timer(ctx, monkeypatch, "0 8 31 12 *", due - timedelta(hours=1))
+    restarted = sr.ScheduleRunner(ctx)
+    after = due + timedelta(minutes=2)
+    assert restarted.tick(after) == []
+    job = sr.load_inventory(ctx)["schedules"]["duid-1"][0]
+    assert sr.next_fire_time_utc(job, now=after) is None
+    following = due.replace(year=2027)
+    restarted.tick(following - timedelta(seconds=10))
+    assert restarted.tick(following + timedelta(seconds=5)) == []
+    assert fake.started == []
+
+
+def test_claim_consumes_one_time_timer_even_when_dispatch_fails(tmp_path, monkeypatch):
+    runner, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
+    due = _utc(2026, 12, 31, 7)
+    _save_timer(ctx, monkeypatch, "0 8 31 12 *", due - timedelta(hours=1))
+
+    def refuse(**kwargs):
+        raise RoutineExecutionError("robot unavailable")
+
+    monkeypatch.setattr(fake, "start_job", refuse)
+    runner.tick(due - timedelta(seconds=10))
+    result, = runner.tick(due + timedelta(seconds=5))
+    assert result["accepted"] is False
+    assert sr.load_inventory(ctx)["schedules"]["duid-1"][0]["enabled"] is False
+
+
+def test_weekly_timer_continues_across_new_year_and_restart(tmp_path, monkeypatch):
+    runner, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
+    thursday = _utc(2026, 12, 31, 7)
+    _save_timer(ctx, monkeypatch, "0 8 * * 4", thursday - timedelta(hours=1))
+    for due in (thursday, thursday + timedelta(days=7)):
+        runner.tick(due - timedelta(seconds=10))
+        runner.tick(due + timedelta(seconds=5))
+        runner = sr.ScheduleRunner(ctx)
+    assert len(fake.started) == 2
+    job = sr.load_inventory(ctx)["schedules"]["duid-1"][0]
+    assert job["enabled"] is True
+    assert job["repeated"] is True
 
 
 def test_one_shot_job_disables_itself_after_firing(tmp_path, monkeypatch):

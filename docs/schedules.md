@@ -34,6 +34,18 @@ with no status element (such a timer starts enabled), as well as the layouts tha
 server cannot start a patrol. If the store cannot save a `set_timer` or `upd_timer`, the
 client gets an error and the request is not forwarded to the robot.
 
+For a new or rescheduled `start_clean` timer, the app sends `minute hour day month *`
+for **Once** and `minute hour * * weekdays` for weekly schedules. The action's
+`repeat` counts cleaning passes. The job's `repeated` flag controls recurrence.
+`upd_timer` only toggles enablement. Existing inventory records are not migrated.
+
+The device supplies no year. For one-time timers saved via `set_timer`, the server
+records the local calendar year in `_timerYear`, using the following year when the
+month and day have already passed. A missed window leaves the job unclaimed,
+with no next run. It cannot roll forward another year. To reschedule it, edit the
+date or time. Explicit recurrence on the jobs API remains independent of this
+device format.
+
 Robots do not all list their native timers the same way. Most answer `get_server_timer`
 with `[name, "on"|"off", ...]`. An S6 MaxV (`roborock.vacuum.a10`, 02.62.46) answers
 `["Y <name> 1 1 <cron> app_start", 0]` for an on timer and `["Y ...", "off", 0]` for an off
@@ -138,9 +150,9 @@ path; they do not establish native timer support on other firmware.
   first occurrence of an ambiguous fall-back time. Automated tests cover this
   policy; matching cloud behavior has not been established.
 - One-time jobs are consumed when evaluated as due, including when dispatch
-  subsequently fails (see Missed runs). Expired imported one-time jobs and extended downtime need
-  further investigation: a five-field cron has no year and can match again in a
-  later year. Begin hardware testing with recurring jobs.
+  subsequently fails (see Missed runs). Older and imported one-time jobs without
+  a saved year can still match in a later year after downtime. Check their dates
+  before enabling them.
 - Test create/edit/delete through the actual app, disabled/missing native timers,
   robot reboot, server/container restart, offline/reconnect, and busy/DND refusal.
 - B01 and other scheduling protocols require separate model validation.

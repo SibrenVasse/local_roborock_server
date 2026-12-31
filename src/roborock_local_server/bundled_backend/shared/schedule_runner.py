@@ -267,6 +267,13 @@ def steps_for_job(job: dict[str, Any]) -> list[RoutineStep]:
     ]
 
 
+def _next_job_fire(job: dict[str, Any], spec: CronSpec, after: datetime) -> datetime | None:
+    upcoming = next_fire(spec, after)
+    if upcoming is not None and job.get("_timerYear", upcoming.year) != upcoming.year:
+        return None
+    return upcoming
+
+
 def next_fire_time_utc(job: dict[str, Any], *, default_timezone: str = "", now: datetime | None = None) -> datetime | None:
     if not as_bool(job.get("enabled", True), True):
         return None
@@ -276,7 +283,7 @@ def next_fire_time_utc(job: dict[str, Any], *, default_timezone: str = "", now: 
     except (CronError, ZoneInfoNotFoundError, ValueError):
         return None
     current = (now or datetime.now(timezone.utc)).astimezone(zone)
-    upcoming = next_fire(spec, current)
+    upcoming = _next_job_fire(job, spec, current)
     return upcoming.astimezone(timezone.utc) if upcoming is not None else None
 
 
@@ -308,7 +315,7 @@ class ScheduleRunner:
                 except (CronError, ZoneInfoNotFoundError, ValueError) as exc:
                     self._logger.warning("Skipping schedule %s on %s: %s", job.get("id"), device_id, exc)
                     continue
-                upcoming = next_fire(spec, since.astimezone(zone))
+                upcoming = _next_job_fire(job, spec, since.astimezone(zone))
                 if upcoming is not None and upcoming.astimezone(timezone.utc) <= until:
                     due.append((str(device_id), copy.deepcopy(job), upcoming))
         return due

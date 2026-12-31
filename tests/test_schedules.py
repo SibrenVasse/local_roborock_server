@@ -260,6 +260,23 @@ def test_jobs_can_be_created_updated_and_deleted_over_http(tmp_path: Path) -> No
     assert [job["id"] for job in remaining] == [new_id]
 
 
+def test_jobs_api_keeps_timer_year_private_and_honors_explicit_recurrence(tmp_path):
+    device_id = "robot"
+    job = {"id": 42, "cron": "0 8 31 12 *", "enabled": True, "repeated": False, "_timerYear": 2001}
+    client, paths = _jobs_client(tmp_path, device_id, [job])
+    collection = f"/user/devices/{device_id}/jobs"
+    listed, = client.get(collection, headers=_hawk_headers(paths.cloud_snapshot_path, collection)).json()["result"]
+    assert "_timerYear" not in listed
+    assert "nextFireTime" not in listed
+
+    item = f"{collection}/42"
+    body, headers = _signed_json(paths, item, {"repeated": True, "_timerYear": 2001})
+    assert client.patch(item, content=body, headers=headers).json()["success"]
+    updated = _stored_job(paths, device_id, 42)
+    assert updated["repeated"] is True
+    assert "_timerYear" not in updated
+
+
 def test_creating_a_job_with_a_bad_cron_is_rejected(tmp_path: Path) -> None:
     device_id = "6HL2zfniaoYYV01CkVuhkO"
     client, paths = _jobs_client(tmp_path, device_id, [])
