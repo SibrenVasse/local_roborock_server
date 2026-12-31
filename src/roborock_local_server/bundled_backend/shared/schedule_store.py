@@ -210,6 +210,7 @@ def upsert_job(
     enabled: bool,
     time_zone: str = "",
     repeated: bool | None = None,
+    timer_year: int | None = None,
     param: dict[str, Any] | None = None,
     override_time_zone: bool = False,
     extra_fields: dict[str, Any] | None = None,
@@ -246,11 +247,18 @@ def upsert_job(
             existing["param"] = copy.deepcopy(param)
         if override_time_zone and time_zone:
             existing["timeZoneId"] = time_zone
+    if timer_year is not None:
+        existing["_timerYear"] = timer_year
+    elif "_timerYear" in existing:
+        # A jobs API edit can replace the timing or convert this to a native or recurring job.
+        old_cron = existing["cron"].replace("?", "*").split()
+        if repeated or has_native_timer(existing) or old_cron != cron.replace("?", "*").split():
+            del existing["_timerYear"]
     existing["cron"] = cron
     existing["enabled"] = enabled
     # Preserve model-specific job fields without allowing a body to replace the
     # path ID, validated fields, or the server's calculated next-fire value.
-    reserved = {"id", "nextFireTime", "cron", "enabled", "timeZoneId", "repeated", "param"}
+    reserved = {"id", "nextFireTime", "cron", "enabled", "timeZoneId", "repeated", "param", "_timerYear"}
     existing.update(copy.deepcopy({key: value for key, value in (extra_fields or {}).items() if key not in reserved}))
     existing.pop("nextFireTime", None)
     _persist(ctx, inventory)

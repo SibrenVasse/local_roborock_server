@@ -366,6 +366,53 @@ WRAPPED_SET_TIMER = {
 }
 
 
+def test_saros_one_time_timer_and_updates_keep_pass_count_separate(ctx):
+    ctx.timezone = "Europe/Amsterdam"
+    timer_id = "1798663759885"
+    settings = {"segments": "1", "repeat": 1, "fan_power": 104, "water_box_mode": 235}
+    params = {"data": [[timer_id, ["0 8 31 12 *", ["start_clean", settings]]]], "need_retry": 1}
+    assert timer_rpc.handle_timer_request(ctx, DUID, "set_timer", params) == ["ok"]
+    job = _job(ctx, timer_id)
+    assert job["repeated"] is False
+    assert job["timeZoneId"] == ctx.timezone
+    assert job["param"]["params"] == [settings]
+
+    for status in ("off", "on"):
+        assert timer_rpc.handle_timer_request(ctx, DUID, "upd_timer", [[timer_id, status]]) == ["ok"]
+        assert _job(ctx, timer_id)["repeated"] is False
+
+    # Change the schedule using LocalRock's status-bearing set_timer layout.
+    for cron, repeated in [("9 22 * * 0,2,4,6", True), ("30 9 1 1 *", False)]:
+        edit = [[timer_id, ["on", [cron, ["start_clean", {"repeat": 2}]]]]]
+        assert timer_rpc.handle_timer_request(ctx, DUID, "set_timer", edit) == ["ok"]
+        job = _job(ctx, timer_id)
+        assert job["repeated"] is repeated
+        assert ("_timerYear" in job) is not repeated
+        assert job["param"]["params"][0]["repeat"] == 2
+
+
+@pytest.mark.parametrize("cron", ["0 8 31 * *", "0 8 1,31 12 *", "0 8 31 12 4", "0 8 * 12 *", "0,30 8 31 12 *"])
+def test_other_cron_forms_do_not_imply_once(ctx, cron):
+    timer_rpc.handle_timer_request(ctx, DUID, "set_timer", [["other", [cron, ["start_clean", {}]]]])
+    assert _job(ctx, "other")["repeated"] is True
+
+
+@pytest.mark.parametrize("cron, repeated", [("0 8 31 12 ?", True), ("0 8 ? * 1", False)])
+def test_settings_edit_preserves_explicit_job_recurrence(ctx, cron, repeated):
+    schedule_store.upsert_job(ctx, DUID, job_id="explicit", cron=cron, enabled=True, repeated=repeated)
+    params = [["explicit", [timer_rpc.device_cron(cron), ["start_clean", {"repeat": 2}]]]]
+    timer_rpc.handle_timer_request(ctx, DUID, "set_timer", params)
+    assert _job(ctx, "explicit")["repeated"] is repeated
+
+
+def test_one_time_edit_of_robot_owned_timer_is_forwarded(ctx):
+    params = [["robot-only", ["0 8 31 12 *", ["start_clean", {}]]]]
+    before = schedule_store.list_jobs(ctx, DUID)
+    with pytest.raises(timer_rpc.ForwardToRobot):
+        timer_rpc.handle_timer_request(ctx, DUID, "set_timer", params, robot_timers={"robot-only"})
+    assert schedule_store.list_jobs(ctx, DUID) == before
+
+
 def test_set_timer_wrapped_in_data_is_stored(ctx):
     # Issue #349: the Saros 20 plugin sends params as {"data": [...], "need_retry": 1}.
     assert timer_rpc.handle_timer_request(ctx, DUID, "set_timer", WRAPPED_SET_TIMER) == ["ok"]

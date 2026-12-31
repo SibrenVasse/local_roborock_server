@@ -10,7 +10,9 @@ import logging
 import re
 import time
 from collections.abc import Callable, Collection
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from roborock.protocol import create_mqtt_decoder, create_mqtt_encoder
 from roborock.roborock_message import RoborockMessage, RoborockMessageProtocol
@@ -101,6 +103,34 @@ def _timer_entry(job: dict[str, Any]) -> list[Any] | None:
     enabled = job.get("enabled", True)
     on = enabled not in (False, 0, "0", "false", "False")
     return [str(job.get("id")), "on" if on else "off", [cron, ["start_clean", job_settings(job)]]]
+
+
+def _timer_recurrence(
+    cron: str, zone: str, existing: dict[str, Any] | None,
+) -> tuple[bool | None, int | None]:
+    """Return recurrence and local year for a new or rescheduled cleaning timer."""
+    if existing is not None:
+        if has_native_timer(existing):
+            return None, None
+        # The device renders '?' as '*'. A settings-only edit must preserve explicit recurrence.
+        if device_cron(str(existing.get("cron") or "")) == device_cron(cron):
+            return None, existing.get("_timerYear")
+        zone = existing.get("timeZoneId") or zone
+    minute, hour, day, month, weekdays = cron.split()
+    if not (minute.isdecimal() and hour.isdecimal()):
+        return None, None
+    if day in ("*", "?") and month == "*":
+        return True, None
+    if day.isdecimal() and month.isdecimal() and weekdays in ("*", "?"):
+        # The device omits the year. Pin the next local calendar date at save time so
+        # missing the dispatch window cannot turn this into a clean a year later.
+        try:
+            today = datetime.now(ZoneInfo(zone)).date()
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise TimerRequestError(f"invalid timer timezone {zone!r}") from exc
+        year = today.year + ((int(month), int(day)) < (today.month, today.day))
+        return False, year
+    return None, None
 
 
 def _parse_set_timer(params: Any) -> _SetTimer:
@@ -201,8 +231,8 @@ def handle_timer_request(
             parse_cron(cron)
         except CronError as exc:
             raise TimerRequestError(str(exc)) from exc
-        stored = {str(job.get("id")) for job in list_jobs(ctx, duid)}
-        if job_id in robot_timers and job_id not in stored:
+        existing = next((job for job in list_jobs(ctx, duid) if str(job.get("id")) == job_id), None)
+        if job_id in robot_timers and existing is None:
             # Editing a timer the robot listed: a copy in the store would run beside the original.
             raise ForwardToRobot(f"timer {job_id} is owned by the robot")
         # An empty action object (what older clients send) leaves the job's settings alone;
@@ -210,13 +240,16 @@ def handle_timer_request(
         settings = {key: value for key, value in action_settings.items() if key in JOB_SETTING_KEYS}
         param = None
         if settings:
-            existing = next((job for job in list_jobs(ctx, duid) if str(job.get("id")) == job_id), None)
             try:
                 param = merge_job_settings(existing.get("param") if existing else None, settings)
             except SettingsError as exc:
                 raise TimerRequestError(str(exc)) from exc
         zone = str(getattr(ctx, "timezone", "") or default_timezone or server_timezone(ctx))
-        upsert_job(ctx, duid, job_id=job_id, cron=cron, enabled=enabled, time_zone=zone, param=param)
+        repeated = timer_year = None
+        if action_name == "start_clean":
+            repeated, timer_year = _timer_recurrence(cron, zone, existing)
+        upsert_job(ctx, duid, job_id=job_id, cron=cron, enabled=enabled, time_zone=zone,
+                   param=param, repeated=repeated, timer_year=timer_year)
         return list(_OK)
 
     if method == "upd_timer":
