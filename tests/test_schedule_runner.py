@@ -1,11 +1,14 @@
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
 import roborock_local_server.backend  # noqa: F401  (puts the bundled `shared` package on sys.path)
-from shared import schedule_runner as sr, timer_rpc
+from shared import routine_runner as rr, schedule_runner as sr, schedule_store, timer_rpc
 from shared.routine_runner import RoutineExecutionError
 
 NEW_YORK = "America/New_York"
@@ -170,7 +173,7 @@ def _save_timer(ctx, monkeypatch, cron, when):
     assert timer_rpc.handle_timer_request(ctx, "duid-1", "set_timer", params) == ["ok"]
 
 
-def test_one_time_timer_survives_restart_and_is_consumed_once(tmp_path, monkeypatch):
+def test_one_time_timer_survives_restart_and_is_disabled_while_queued(tmp_path, monkeypatch):
     _, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
     # Amsterdam midnight on Jan 1 is still Dec 31 UTC.
     saved_at = _utc(2026, 12, 31, 22, 30)
@@ -193,6 +196,192 @@ def test_one_time_timer_survives_restart_and_is_consumed_once(tmp_path, monkeypa
     assert len(fake.started) == 1
 
 
+def _dispatch_timer(tmp_path, monkeypatch, *, outcome, segments="1", repeated=False, native=False, on_start=None):
+    """Run the real queue and claim path at Amsterdam midnight with only MQTT stubbed."""
+    due = _utc(2026, 12, 31, 23)
+    job = _job(id=42, cron="0 0 1 1 *", timeZoneId="Europe/Amsterdam", repeated=repeated)
+    job["param"]["params"][0]["segments"] = segments
+    if native:
+        job["param"]["params"][0]["name"] = "robot-timer"
+    disabled = _job(id=43, cron=job["cron"], timeZoneId=job["timeZoneId"], enabled=False, repeated=False)
+    runner, ctx, _ = _runner_with_inventory(tmp_path, monkeypatch, [job, disabled])
+    ctx.runtime_credentials = None
+    ctx.localkey = "fake"
+    routines = rr.RoutineRunner(ctx)
+    monkeypatch.setattr(sr, "get_routine_runner", lambda _: routines)
+    monkeypatch.setattr(rr, "datetime", SimpleNamespace(now=lambda zone: due.astimezone(zone)))
+    starts = []
+
+    class Client:
+        def __init__(self, *args): pass
+        async def connect(self): pass
+        async def close(self): pass
+
+        async def get_status(self):
+            if outcome == "offline":
+                raise RoutineExecutionError("offline")
+            if outcome == "expired":
+                monkeypatch.setattr(rr, "datetime", SimpleNamespace(now=lambda zone: due + timedelta(minutes=2)))
+
+        async def send_command(self, command, params=None):
+            if command == rr.SchedulerCommand.GET_SERVER_TIMER:
+                return [["robot-timer", "on", 1]]
+            if command not in rr._STEP_START_COMMANDS:
+                return ["ok"]  # Settings acknowledgements alone must never delete the timer.
+            starts.append(command.value)
+            if outcome == "fallback" and params is not None:
+                raise RoutineExecutionError({"code": -10005, "message": "invalid params"})
+            if on_start:
+                on_start(ctx)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return ["ok"] if outcome == "fallback" else outcome
+
+    monkeypatch.setattr(rr, "_RoutineMqttClient", Client)
+
+    async def run():
+        runner.tick(due - timedelta(seconds=10))
+        result, = runner.tick(due)
+        assert result["accepted"]
+        # The task has only been queued. A restart here cannot send the same start.
+        assert schedule_store.list_jobs(ctx, "duid-1")[0]["enabled"] is repeated
+        task = routines._tasks_by_device["duid-1"].task
+        restarted = sr.ScheduleRunner(ctx)
+        restarted.tick(due - timedelta(seconds=10))
+        assert restarted.tick(due) == []
+        if outcome == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif outcome == "offline" or isinstance(outcome, Exception):
+            with pytest.raises(RoutineExecutionError):
+                await task
+        else:
+            await task
+
+    asyncio.run(run())
+    saved = sr.load_inventory(ctx)
+    assert saved["schedule_occurrences"]["duid-1"] == {"42": int(due.timestamp())}
+    assert saved["schedules"]["duid-1"][-1] == disabled
+    return ctx, starts, due
+
+
+@pytest.mark.parametrize("segments, command", [("1", "app_segment_clean"), ("0", "app_start")])
+def test_acknowledged_one_time_start_removes_only_the_dispatched_job(tmp_path, monkeypatch, segments, command):
+    ctx, starts, due = _dispatch_timer(tmp_path, monkeypatch, outcome=["ok"], segments=segments)
+    assert starts == [command]
+    assert [job["id"] for job in schedule_store.list_jobs(ctx, "duid-1")] == [43]
+    assert [row[0] for row in timer_rpc.handle_timer_request(ctx, "duid-1", "get_timer", [])] == ["43"]
+    restarted = sr.ScheduleRunner(ctx)
+    restarted.tick(due - timedelta(seconds=10))
+    assert restarted.tick(due) == []
+    following = due.replace(year=2027)
+    restarted.tick(following - timedelta(seconds=10))
+    assert restarted.tick(following) == []
+
+
+def test_restoring_removed_timer_cannot_replay_its_occurrence(tmp_path, monkeypatch):
+    ctx, starts, due = _dispatch_timer(tmp_path, monkeypatch, outcome="ok")
+    # Simulate re-import of an enabled row with the same ID after cleanup.
+    _save_timer(ctx, monkeypatch, "0 0 1 1 *", due - timedelta(minutes=5))
+    restored = next(job for job in schedule_store.list_jobs(ctx, "duid-1") if job["id"] == 42)
+    assert restored["enabled"] is True
+    restarted = sr.ScheduleRunner(ctx)
+    restarted.tick(due - timedelta(seconds=10))
+    assert restarted.tick(due) == []
+    assert starts == ["app_segment_clean"]
+
+
+@pytest.mark.parametrize("outcome", [
+    "cancel", RoutineExecutionError("timed out"),
+    ["retry"], [], {}, None, ["ok", "unexpected"],
+])
+def test_unconfirmed_one_time_start_keeps_disabled_job_and_claim(tmp_path, monkeypatch, outcome):
+    ctx, starts, due = _dispatch_timer(tmp_path, monkeypatch, outcome=outcome)
+    assert len(starts) == (0 if outcome == "cancel" else 1)
+    job = schedule_store.list_jobs(ctx, "duid-1")[0]
+    assert job["id"] == 42 and job["enabled"] is False
+    restarted = sr.ScheduleRunner(ctx)
+    restarted.tick(due - timedelta(seconds=10))
+    assert restarted.tick(due) == []
+
+
+@pytest.mark.parametrize("outcome", ["offline", "expired", RoutineExecutionError({"code": -1, "message": "refused"})])
+def test_definite_failure_removes_one_time_job_but_keeps_claim(tmp_path, monkeypatch, outcome):
+    ctx, starts, due = _dispatch_timer(tmp_path, monkeypatch, outcome=outcome)
+    assert len(starts) == (0 if outcome in ("offline", "expired") else 1)
+    assert [job["id"] for job in schedule_store.list_jobs(ctx, "duid-1")] == [43]
+    assert sr.load_inventory(ctx)["schedule_occurrences"]["duid-1"]["42"] == int(due.timestamp())
+
+
+@pytest.mark.parametrize("native, repeated", [(True, False), (False, True)])
+@pytest.mark.parametrize("outcome", [["ok"], RoutineExecutionError({"code": -1, "message": "refused"})])
+def test_dispatch_does_not_remove_native_or_recurring_jobs(tmp_path, monkeypatch, native, repeated, outcome):
+    ctx, starts, _ = _dispatch_timer(tmp_path, monkeypatch, outcome=outcome, native=native, repeated=repeated)
+    assert starts == (["server_scheduled_start"] if native else ["app_segment_clean"])
+    job = schedule_store.list_jobs(ctx, "duid-1")[0]
+    assert job["id"] == 42 and job["enabled"] is repeated
+
+
+@pytest.mark.parametrize("outcome", [["ok"], RoutineExecutionError({"code": -1, "message": "refused"})])
+def test_reply_after_edit_cannot_delete_a_replacement(tmp_path, monkeypatch, outcome):
+    def edit(ctx):
+        schedule_store.upsert_job(ctx, "duid-1", job_id=42, cron="0 9 2 1 *", enabled=False)
+
+    ctx, _, _ = _dispatch_timer(tmp_path, monkeypatch, outcome=outcome, on_start=edit)
+    assert schedule_store.list_jobs(ctx, "duid-1")[0]["cron"] == "0 9 2 1 *"
+
+
+def test_acknowledged_whole_home_fallback_removes_one_time_job(tmp_path, monkeypatch):
+    ctx, starts, _ = _dispatch_timer(tmp_path, monkeypatch, outcome="fallback", segments="0")
+    assert starts == ["app_start", "app_start"]
+    assert [job["id"] for job in schedule_store.list_jobs(ctx, "duid-1")] == [43]
+
+
+def test_cleanup_failure_leaves_the_disabled_job_and_replay_guard(tmp_path, monkeypatch):
+    def fail_cleanup(ctx):
+        monkeypatch.setattr(schedule_store, "write_inventory", lambda *args: False)
+
+    with pytest.raises(OSError, match="persist schedule"):
+        _dispatch_timer(tmp_path, monkeypatch, outcome=["ok"], on_start=fail_cleanup)
+    saved = json.loads((tmp_path / "web_api_inventory.json").read_text())
+    assert saved["schedules"]["duid-1"][0]["enabled"] is False
+    assert "42" in saved["schedule_occurrences"]["duid-1"]
+
+
+def test_late_ack_cannot_remove_an_identical_job_without_the_original_claim(tmp_path, monkeypatch):
+    due = _utc(2026, 9, 28, 15)
+    job = _job(repeated=False, type="clean")
+    _, ctx, _ = _runner_with_inventory(tmp_path, monkeypatch, [job])
+    assert schedule_store.claim_occurrence(ctx, "duid-1", job, due)
+    assert schedule_store.delete_job(ctx, "duid-1", job["id"])
+    replacement = schedule_store.upsert_job(
+        ctx, "duid-1", job_id=job["id"], cron=job["cron"], enabled=False,
+        repeated=False, time_zone=NEW_YORK, param=job["param"],
+    )
+    assert replacement == {**job, "enabled": False}
+    assert not schedule_store.remove_dispatched_one_time_job(ctx, "duid-1", job, due)
+    assert schedule_store.list_jobs(ctx, "duid-1") == [replacement]
+
+
+def test_concurrent_ticks_claim_one_time_timer_only_once(tmp_path, monkeypatch):
+    first, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [_job(repeated=False)])
+    second = sr.ScheduleRunner(ctx)
+    due = _utc(2026, 9, 28, 15)
+    ready = Barrier(2, timeout=5)
+
+    def synchronized_claim(*args):
+        ready.wait()  # Both runners have already read the same enabled row.
+        return schedule_store.claim_occurrence(*args)
+
+    monkeypatch.setattr(sr, "claim_occurrence", synchronized_claim)
+    for runner in (first, second):
+        runner.tick(due - timedelta(seconds=10))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda runner: runner.tick(due), (first, second)))
+    assert sum(map(len, results)) == len(fake.started) == 1
+
+
 def test_missed_one_time_timer_never_rolls_to_another_year(tmp_path, monkeypatch):
     _, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
     due = _utc(2026, 12, 31, 7)
@@ -208,19 +397,24 @@ def test_missed_one_time_timer_never_rolls_to_another_year(tmp_path, monkeypatch
     assert fake.started == []
 
 
-def test_claim_consumes_one_time_timer_even_when_dispatch_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("busy", [True, False])
+def test_claim_consumes_one_time_timer_even_when_dispatch_fails(tmp_path, monkeypatch, busy):
     runner, ctx, fake = _runner_with_inventory(tmp_path, monkeypatch, [])
     due = _utc(2026, 12, 31, 7)
     _save_timer(ctx, monkeypatch, "0 8 31 12 *", due - timedelta(hours=1))
 
     def refuse(**kwargs):
+        if busy:
+            return {"accepted": False, "status": "routine_in_progress"}
         raise RoutineExecutionError("robot unavailable")
 
     monkeypatch.setattr(fake, "start_job", refuse)
     runner.tick(due - timedelta(seconds=10))
     result, = runner.tick(due + timedelta(seconds=5))
     assert result["accepted"] is False
-    assert sr.load_inventory(ctx)["schedules"]["duid-1"][0]["enabled"] is False
+    saved = sr.load_inventory(ctx)
+    assert saved["schedules"]["duid-1"] == []
+    assert saved["schedule_occurrences"]["duid-1"] == {"42": int(due.timestamp())}
 
 
 def test_weekly_timer_continues_across_new_year_and_restart(tmp_path, monkeypatch):

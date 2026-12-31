@@ -35,8 +35,9 @@ from roborock.roborock_message import RoborockDataProtocol, RoborockMessage, Rob
 from roborock.roborock_typing import RoborockCommand
 
 from .context import ServerContext
+from .data_helpers import as_bool
 from .native_timers import parse_native_timers
-from .schedule_store import claimed_job_is_current
+from .schedule_store import claimed_job_is_current, remove_dispatched_one_time_job
 
 __all__ = [
     "RoutineCommand",
@@ -596,7 +597,14 @@ class _RoutineMqttClient:
             if response.api_error is not None:
                 future.set_exception(response.api_error)
             else:
-                future.set_result(response.data)
+                data = response.data
+                # python-roborock normalizes a bare "ok" to {}. An actual empty object
+                # is ambiguous, so keep the explicit acknowledgement distinguishable.
+                if data == {} and dps is not None:
+                    raw = json.loads(dps[str(RoborockMessageProtocol.RPC_RESPONSE.value)])
+                    if raw.get("result") == "ok":
+                        data = "ok"
+                future.set_result(data)
 
     async def send_command(
         self,
@@ -875,6 +883,7 @@ class RoutineRunner:
         name: str,
         steps: list[RoutineStep],
         expected_job: dict[str, Any] | None = None,
+        due: datetime | None = None,
         deadline: datetime | None = None,
     ) -> dict[str, Any]:
         """Run a scheduled job's steps; never interrupts a routine already running."""
@@ -890,7 +899,7 @@ class RoutineRunner:
         scene = {"id": job_id, "name": name, "device_id": device_id}
         task = asyncio.get_running_loop().create_task(
             self._run_steps(scene=scene, steps=steps, sync_scene_tids=False,
-                            schedule_job=copy.deepcopy(expected_job), schedule_deadline=deadline),
+                            schedule_job=copy.deepcopy(expected_job), schedule_due=due, schedule_deadline=deadline),
             name=f"routine-job-{job_id}-{device_id}",
         )
         self._tasks_by_device[device_id] = _ActiveRoutine(task=task, scene_id=job_id, scene_name=name)
@@ -1022,13 +1031,12 @@ class RoutineRunner:
         logger: logging.LoggerAdapter,
         step: RoutineStep,
         routine_command: RoutineCommand,
-    ) -> None:
+    ) -> Any:
         attempts = 0
         while True:
             attempts += 1
             try:
-                await client.send_command(routine_command.command, routine_command.params)
-                return
+                return await client.send_command(routine_command.command, routine_command.params)
             except RoborockUnsupportedFeature as exc:
                 if not _is_optional_unsupported_command(routine_command.command, exc):
                     raise
@@ -1070,7 +1078,9 @@ class RoutineRunner:
         logger: logging.LoggerAdapter,
         step: RoutineStep,
         commands: list[RoutineCommand],
-    ) -> None:
+    ) -> bool:
+        """Return whether the robot explicitly acknowledged the cleaning start."""
+        started = False
         for routine_command in commands:
             logger.info(
                 "Routine step=%s method=%s command=%s params=%s",
@@ -1079,12 +1089,15 @@ class RoutineRunner:
                 routine_command.command.value,
                 routine_command.params,
             )
-            await self._send_step_command(
+            result = await self._send_step_command(
                 client=client,
                 logger=logger,
                 step=step,
                 routine_command=routine_command,
             )
+            if routine_command.command in _STEP_START_COMMANDS:
+                started = result == ["ok"] or result == "ok"
+        return started
 
     async def _run_scene(self, *, scene: dict[str, Any], steps: list[RoutineStep]) -> None:
         await self._run_steps(scene=scene, steps=steps, sync_scene_tids=True)
@@ -1096,6 +1109,7 @@ class RoutineRunner:
         steps: list[RoutineStep],
         sync_scene_tids: bool,
         schedule_job: dict[str, Any] | None = None,
+        schedule_due: datetime | None = None,
         schedule_deadline: datetime | None = None,
     ) -> None:
         device_id = scene_device_id(scene)
@@ -1117,8 +1131,15 @@ class RoutineRunner:
         )
 
         client = _RoutineMqttClient(self._context, device, logger)
-        await client.connect()
+        one_time = (
+            schedule_job is not None and schedule_due is not None
+            and not as_bool(schedule_job.get("repeated", True), True)
+            and all(step.method != SCHEDULE_SERVER_START for step in steps)
+        )
+        sending_commands = False
+        outcome = None
         try:
+            await client.connect()
             if sync_scene_tids:
                 await self._sync_scene_tids(client=client, scene=scene, device_id=device_id, logger=logger)
             for step_index, step in enumerate(steps):
@@ -1136,15 +1157,19 @@ class RoutineRunner:
                     # Legacy jobs have no native flag to read, but still require
                     # a live robot before sending cleaning commands.
                     await client.get_status()
-                if schedule_job is not None and not claimed_job_is_current(self._context, device_id, schedule_job):
+                if schedule_job is not None and not claimed_job_is_current(
+                    self._context, device_id, schedule_job, schedule_due
+                ):
                     logger.info("Skipping schedule: job changed during dispatch")
                     return
                 if schedule_deadline is not None and datetime.now(timezone.utc) >= schedule_deadline:
                     logger.info("Skipping schedule: dispatch window expired")
+                    outcome = "expired dispatch window"
                     return
                 waits_for_step_complete = RoborockDataProtocol.TASK_COMPLETE.value in step.finish_dp_ids
+                sending_commands = True
                 try:
-                    await self._send_step_commands(
+                    started = await self._send_step_commands(
                         client=client, logger=logger, step=step, commands=commands_for_step(step)
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -1156,14 +1181,35 @@ class RoutineRunner:
                         step.step_id,
                         _exception_error_message(exc),
                     )
-                    await self._send_step_commands(client=client, logger=logger, step=step, commands=fallback)
+                    started = await self._send_step_commands(client=client, logger=logger, step=step, commands=fallback)
+                if started:
+                    outcome = "acknowledged start"
+                elif one_time:
+                    logger.warning("Unconfirmed start for one-time schedule %s, keeping disabled job", schedule_job["id"])
                 if waits_for_step_complete:
                     logger.info("Waiting for ready state step=%s scene=%s", step.step_id, _scene_name(scene))
                     await client.wait_for_step_complete()
                     if step_index < len(steps) - 1:
                         await client.wait_for_dock_settle()
+        except Exception as exc:
+            if one_time:
+                # A failed connection or status check precedes the start. Once commands
+                # are in flight, only a definite robot rejection rules out a lost ACK.
+                refused = _exception_error_code(exc) is not None or isinstance(exc, RoborockUnsupportedFeature)
+                if not sending_commands or refused:
+                    outcome = "failed dispatch"
+                else:
+                    logger.warning("Keeping disabled one-time schedule %s after uncertain dispatch", schedule_job["id"])
+            raise
         finally:
-            await client.close()
+            try:
+                if one_time and outcome is not None:
+                    if remove_dispatched_one_time_job(self._context, device_id, schedule_job, schedule_due):
+                        logger.info("Removed one-time schedule %s after %s", schedule_job["id"], outcome)
+                    else:
+                        logger.info("Skipping cleanup of changed one-time schedule %s", schedule_job["id"])
+            finally:
+                await client.close()
 
         logger.info("Completed routine scene=%s device=%s", _scene_name(scene), device_id)
 

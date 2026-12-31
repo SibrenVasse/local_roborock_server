@@ -886,6 +886,24 @@ def test_run_scene_aborts_when_start_command_is_unsupported(tmp_path: Path, monk
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("result", ["ok", ["ok"], {}, [], ["retry"]])
+def test_mqtt_client_preserves_explicit_start_acknowledgements(result):
+    from types import SimpleNamespace
+
+    async def receive():
+        future = asyncio.get_running_loop().create_future()
+        payload = {"dps": {"102": json.dumps({"id": 17, "result": result})}}
+        message = routine_runner_module.RoborockMessage(
+            protocol=routine_runner_module.RoborockMessageProtocol.RPC_RESPONSE,
+            payload=json.dumps(payload).encode(),
+        )
+        client = SimpleNamespace(_decoder=lambda _: [message], _pending={17: future})
+        routine_runner_module._RoutineMqttClient._on_message(client, b"")
+        assert future.result() == result
+
+    asyncio.run(receive())
+
+
 def _schedule_step(**entry) -> RoutineStep:
     return RoutineStep(step_id=1, name="Schedule 1", method=SCHEDULE_APP_START, params=[entry], finish_dp_ids=())
 
