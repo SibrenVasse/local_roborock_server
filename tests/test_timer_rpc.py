@@ -81,6 +81,8 @@ def test_native_jobs_are_not_fabricated_as_legacy_timers(ctx, serialized):
             job["param"] = json.dumps(job["param"])
         path.write_text(json.dumps(inventory))
     assert timer_rpc.handle_timer_request(ctx, DUID, "get_timer", []) == []
+    assert timer_rpc.handle_timer_request(ctx, DUID, "get_timer_summary", []) == []
+    assert timer_rpc.handle_timer_request(ctx, DUID, "get_timer_detail", ["3549431"]) == []
     assert len(schedule_store.list_jobs(ctx, DUID)) == 3
 
 
@@ -567,6 +569,102 @@ def test_a_pending_get_timer_is_cleared_once_the_robot_has_answered(ctx):
 ROBOT_TIMER = ["legacy-1", "on", ["0 9 * * *", ["start_clean", {}]]]
 
 
+def test_official_app_reads_a_stored_timer_after_an_empty_robot_summary(ctx):
+    interceptor = timer_rpc.TimerRpcInterceptor(ctx)
+    timer_id = "1797104326865"
+
+    def local(method, params):
+        response = _decode_reply(interceptor(DUID, _encode_request(method, params)))
+        assert response.api_error is None
+        return response.data
+
+    def summary():
+        assert interceptor(DUID, _encode_request("get_timer_summary", [])) is None
+        return _decode_reply(interceptor.merge_response(DUID, _encode_robot_reply(4242, []))).data
+
+    assert local("set_timer", WRAPPED_SET_TIMER) == ["ok"]
+    assert summary() == ["3549431", "3549434", "3878757", timer_id]
+    settings = {
+        "repeat": 1, "water_box_mode": 235, "segments": "2,1", "mop_mode": 300,
+        "fan_power": 102, "clean_mop": 1,
+    }
+    spec = ["38 22 * * 0,6", ["start_clean", settings]]
+    assert local("get_timer_detail", [timer_id]) == [[timer_id, "on", spec]]
+    assert local("upd_timer", {"data": [[timer_id, "off"]], "need_retry": 1}) == ["ok"]
+    assert timer_id in summary()
+    assert local("get_timer_detail", [timer_id]) == [[timer_id, "off", spec]]
+    assert local("set_timer", _edit_legacy_timer(timer_id)) == ["ok"]
+    assert local("get_timer_detail", [timer_id]) == [[timer_id, "on", ["30 7 * * 1,2", spec[1]]]]
+    assert local("del_timer", [timer_id]) == ["ok"]
+    assert timer_id not in summary()
+    assert timer_rpc.handle_timer_request(ctx, DUID, "get_timer_detail", [timer_id]) == []
+
+
+def test_mixed_timer_reads_deduplicate_and_keep_robot_ownership_across_detail_calls(ctx):
+    interceptor = timer_rpc.TimerRpcInterceptor(ctx)
+    robot_ids = ["legacy-1", "legacy-2", "3549431", "legacy-1"]
+    assert interceptor(DUID, _encode_request("get_timer_summary", [])) is None
+    summary = _decode_reply(interceptor.merge_response(DUID, _encode_robot_reply(4242, robot_ids)))
+    assert summary.data == ["legacy-1", "legacy-2", "3549431", "3549434", "3878757"]
+
+    # The bundled app sends one ID per call. Also accept a flat list, preserving request order.
+    ids = ["3549434", "legacy-1", "missing", "3549431", "legacy-1"]
+    assert interceptor(DUID, _encode_request("get_timer_detail", ids)) is None
+    collision = ["3549431", "off", ["9 22 * * 0,2,4,6", ["start_clean", {"map_index": 0, "seq_type": 0}]]]
+    unrelated = ["legacy-2", "on", ROBOT_TIMER[2]]
+    reply = _encode_robot_reply(4242, [unrelated, collision, ROBOT_TIMER, ROBOT_TIMER])
+    disabled = timer_rpc.handle_timer_request(ctx, DUID, "get_timer", [])[1]
+    assert _decode_reply(interceptor.merge_response(DUID, reply)).data == [disabled, ROBOT_TIMER, collision]
+    assert interceptor(DUID, _encode_request("get_timer_detail", ["legacy-1"])) is None
+    assert interceptor.merge_response(DUID, _encode_robot_reply(4242, [ROBOT_TIMER])) is None
+    assert interceptor(DUID, _encode_request("set_timer", _edit_legacy_timer("legacy-2"))) is None
+
+
+def test_native_only_summary_and_out_of_order_detail_replies(ctx):
+    for job in schedule_store.list_jobs(ctx, DUID):
+        schedule_store.delete_job(ctx, DUID, str(job["id"]))
+    interceptor = timer_rpc.TimerRpcInterceptor(ctx)
+    assert interceptor(DUID, _encode_request("get_timer_summary", [])) is None
+    assert interceptor.merge_response(DUID, _encode_robot_reply(4242, ["legacy-1", "legacy-2"])) is None
+    assert interceptor(DUID, _encode_request("get_timer_detail", ["legacy-1"], 11)) is None
+    assert interceptor(DUID, _encode_request("get_timer_detail", ["legacy-2"], 12)) is None
+    other = ["legacy-2", "off", ROBOT_TIMER[2]]
+    for request_id, expected in [(12, other), (11, ROBOT_TIMER)]:
+        reply = _encode_robot_reply(request_id, [ROBOT_TIMER, other])
+        response = _decode_reply(interceptor.merge_response(DUID, reply))
+        assert response.request_id == request_id
+        assert response.data == [expected]
+
+
+def test_detail_never_returns_unrequested_timers(ctx):
+    interceptor = timer_rpc.TimerRpcInterceptor(ctx)
+    assert _decode_reply(interceptor(DUID, _encode_request("get_timer_detail", []))).data == []
+    for result in ([], [ROBOT_TIMER]):
+        assert interceptor(DUID, _encode_request("get_timer_detail", ["unknown"])) is None
+        reply = _encode_robot_reply(4242, result)
+        assert _decode_reply(interceptor.merge_response(DUID, reply) or reply).data == []
+    assert interceptor(DUID, _encode_request("get_timer_detail", ["unknown"])) is None
+    assert interceptor.merge_response(DUID, _robot_error_frame(4242)) is None
+
+
+@pytest.mark.parametrize("method, params", [
+    ("get_timer_summary", []),
+    ("get_timer_detail", ["3549434", "unknown"]),
+])
+def test_split_timer_reads_fall_back_to_only_matching_entries(ctx, method, params):
+    interceptor = timer_rpc.TimerRpcInterceptor(ctx)
+    request = _encode_request(method, params)
+    expected = timer_rpc.handle_timer_request(ctx, DUID, method, params)
+    assert interceptor(DUID, request) is None
+    _, fallback = interceptor.request_fallback(DUID, request)
+    assert _decode_reply(fallback()).data == expected
+    assert fallback() is None
+    assert interceptor(DUID, request) is None
+    _, fallback = interceptor.request_fallback(DUID, request)
+    assert _decode_reply(interceptor.merge_response(DUID, _robot_error_frame(4242))).data == expected
+    assert fallback() is None
+
+
 def _edit_legacy_timer(job_id="legacy-1"):
     return [[job_id, ["30 7 * * 1,2", ["start_clean", {"fan_power": 102}]]]]
 
@@ -640,7 +738,8 @@ def test_get_timer_writes_sunday_as_zero(ctx):
     assert timer_rpc.device_cron("0 8 * * 1,7") == "0 8 * * 0,1"
 
 
-def test_bridge_merges_get_timer_reply_for_all_cloud_sessions_sharing_a_duid(ctx):
+@pytest.mark.parametrize("method", ["get_timer", "get_timer_summary"])
+def test_bridge_merges_get_timer_reply_for_all_cloud_sessions_sharing_a_duid(ctx, method):
     # When multiple cloud sessions share a duid, merge_response must rewrite the reply for all of them.
     interceptor = timer_rpc.TimerRpcInterceptor(ctx)
     bridge = MqttTopicBridge(
@@ -675,7 +774,7 @@ def test_bridge_merges_get_timer_reply_for_all_cloud_sessions_sharing_a_duid(ctx
         )
         await bridge._handle_cloud_message(client, set_req, localrock_session, localrock_session.topic_in)
 
-        get_req = SimpleNamespace(payload=_encode_request("get_timer", [], request_id=18837), qos=0, retain=False)
+        get_req = SimpleNamespace(payload=_encode_request(method, [], request_id=18837), qos=0, retain=False)
         await bridge._handle_cloud_message(client, get_req, localrock_session, localrock_session.topic_in)
         sent.clear()
 
@@ -687,5 +786,6 @@ def test_bridge_merges_get_timer_reply_for_all_cloud_sessions_sharing_a_duid(ctx
     by_topic = dict(sent)
     assert set(by_topic) == {earlier_session.topic_out, localrock_session.topic_out}
     for topic in (earlier_session.topic_out, localrock_session.topic_out):
-        ids = [entry[0] for entry in _decode_reply(by_topic[topic]).data]
+        result = _decode_reply(by_topic[topic]).data
+        ids = result if method == "get_timer_summary" else [entry[0] for entry in result]
         assert ids == ["3549431", "3549434", "3878757", "1797190385"]

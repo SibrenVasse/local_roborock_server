@@ -15,13 +15,16 @@ restoration, daily reset, and recovery. The server provides the underlying APIs.
 | PUT/PATCH `/user/devices/{duid}/jobs/{id}` | Verify native enablement when supplied, then save; preserve omitted fields and unknown model fields; `result` is `"done"` |
 | DELETE an item | Remove the stored job and its occurrence record; `result` is `"done"` |
 | `get/set/upd/del_server_timer` | Forward unchanged to the robot, which owns these timer entries |
-| Legacy `get/set/upd/del_timer` | `set_timer` and the `upd_timer`/`del_timer` of a stored job are answered from the store. `get_timer` goes to the robot and the store's jobs are added to its reply (if the robot has not answered after 6 seconds, the store's jobs are sent alone; a robot error reply is passed through). Anything about a timer the store does not hold, and patrol timers, go to the robot |
+| Legacy `get/set/upd/del_timer` | The store handles new cleaning timers and edits to stored timers. Robot-owned timers and patrol timers go to the robot. `get_timer` combines the robot's timers with stored jobs. |
+| `get_timer_summary` and `get_timer_detail` | The summary lists unique timer IDs as strings, including disabled timers. Detail returns only the requested IDs in the same format as `get_timer`. The server answers local-only details directly and merges mixed replies by ID, keeping the robot's entry on a collision. |
 | Native scheduled execution | Verify the robot timer is on, then send `server_scheduled_start` with the complete settings entry |
 
 A job's numeric `id` is different from the robot timer's string ID in
 `param.params[0].name`. Imported or previously unsynchronized jobs can disagree with the native timer.
 The server now reconciles enablement and still checks both before execution.
-Native jobs are not duplicated in the legacy `get_timer` view; clients must read the jobs API to list native-linked jobs.
+All three timer reads omit local copies of jobs linked to native server timers.
+For forwarded reads with matching stored entries, the server returns those entries alone
+if the robot replies with an error or stays silent for six seconds.
 
 The write calls (POST, PUT, DELETE) answer with a plain string in `result` because the
 app's `IotApi` declares them as `ApiReturn<String>`; only GET returns the job list. The
