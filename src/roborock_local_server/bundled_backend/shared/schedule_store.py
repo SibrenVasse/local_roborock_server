@@ -315,9 +315,29 @@ def claim_occurrence(ctx: ServerContext, duid: str, job: dict[str, Any], due: da
     return True
 
 
-def claimed_job_is_current(ctx: ServerContext, duid: str, job: dict[str, Any]) -> bool:
+def _matches_claim(inventory: dict[str, Any], duid: str, job: dict[str, Any], due: datetime | None) -> bool:
+    if due is not None:
+        claim = inventory.get("schedule_occurrences", {}).get(duid, {}).get(str(job["id"]))
+        if claim != int(due.timestamp()):
+            return False
+    expected = job if as_bool(job.get("repeated", True), True) else {**job, "enabled": False}
+    jobs = _jobs_for(inventory, duid, create=False) or []
+    return [item for item in jobs if _same_id(item, job["id"])] == [expected]
+
+
+def claimed_job_is_current(ctx: ServerContext, duid: str, job: dict[str, Any], due: datetime | None = None) -> bool:
     """Recheck after network awaits; a time edit must cancel stale queued work."""
-    expected = copy.deepcopy(job)
-    if not as_bool(job.get("repeated", True), True):
-        expected["enabled"] = False  # Consumed atomically by claim_occurrence.
-    return any(item == expected for item in list_jobs(ctx, duid))
+    return _matches_claim(load_inventory(ctx), duid, job, due)
+
+
+@inventory_mutation
+def remove_dispatched_one_time_job(ctx: ServerContext, duid: str, job: dict[str, Any], due: datetime) -> bool:
+    """Remove a finished one-time dispatch without dropping the persistent replay guard."""
+    if as_bool(job.get("repeated", True), True) or native_timer_name(job) is not None:
+        return False
+    inventory = load_inventory(ctx)
+    if not _matches_claim(inventory, duid, job, due):
+        return False
+    inventory["schedules"][duid].remove({**job, "enabled": False})
+    _persist(ctx, inventory)
+    return True

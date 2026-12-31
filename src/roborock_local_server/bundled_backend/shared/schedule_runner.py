@@ -21,7 +21,7 @@ from .routine_runner import (
     RoutineStep,
     get_routine_runner,
 )
-from .schedule_store import claim_occurrence
+from .schedule_store import claim_occurrence, remove_dispatched_one_time_job
 
 if TYPE_CHECKING:
     from .context import ServerContext
@@ -336,9 +336,11 @@ class ScheduleRunner:
         previous = max(previous, current - timedelta(seconds=MAX_LATENESS_SECONDS))
         for device_id, job, due in self.due_jobs(previous, current):
             job_id = job.get("id")
+            claimed = False
             try:
                 steps = steps_for_job(job)
-                if not claim_occurrence(self._context, device_id, job, due):
+                claimed = claim_occurrence(self._context, device_id, job, due)
+                if not claimed:
                     continue
                 result = runner.start_job(
                     device_id=device_id,
@@ -346,13 +348,21 @@ class ScheduleRunner:
                     name=steps[0].name,
                     steps=steps,
                     expected_job=job,
+                    due=due,
                     deadline=due.astimezone(timezone.utc) + timedelta(seconds=MAX_LATENESS_SECONDS),
                 )
             except (RoutineExecutionError, ValueError, OSError) as exc:
                 self._logger.warning("Schedule %s on %s not started: %s", job_id, device_id, exc)
                 result = {"accepted": False, "status": "error", "error": str(exc), "deviceId": device_id}
             else:
-                self._logger.info("Schedule %s on %s fired: %s", job_id, device_id, result.get("status"))
+                self._logger.info("Schedule %s on %s dispatch request: %s", job_id, device_id, result.get("status"))
+            if claimed and result.get("accepted") is False:
+                # The runner declined the job synchronously, so no task will finish it.
+                try:
+                    if remove_dispatched_one_time_job(self._context, device_id, job, due):
+                        self._logger.warning("Removed rejected one-time schedule %s on %s", job_id, device_id)
+                except OSError:
+                    self._logger.exception("Could not remove rejected one-time schedule %s on %s", job_id, device_id)
             results.append({"jobId": job_id, **result})
         return results
 

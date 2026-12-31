@@ -128,8 +128,25 @@ There is no catch-up:
   retried later.
 - A recurring job stays enabled and runs at its next occurrence. Day and month names
   (`MON-FRI`, `JAN`) work in crons, and so do ranges that wrap past Sunday (`FRI-SUN`, `6-0`).
-- A one-time job (`repeated` false) is disabled when its occurrence is claimed, whether or not
-  the clean then started. It does not run again, even after a failure.
+- A one-time job (`repeated` false) is disabled in the same write as its claim.
+  Queueing the task leaves the disabled row in place.
+
+### One-time schedule cleanup
+
+For a server-owned one-time job, the server removes the row once the robot
+acknowledges the cleaning start (`"ok"` or `["ok"]`). It does not wait for cleaning
+to finish. A definite failure also removes the row. This includes a busy runner,
+a failed connection or status check, an expired dispatch window after that check,
+and an explicit robot rejection. Check the server logs for the outcome.
+
+A timeout while sending commands, an unclear reply, cancellation or a crash
+before cleanup leaves a disabled row for inspection. Check the robot's cleaning
+history before scheduling a replacement. No automatic replay occurs. Cleanup
+keeps the original `schedule_occurrences` entry and skips a job whose definition
+or claim has changed. It never removes native timers or unclaimed disabled jobs.
+
+These failure and timeout rules are local policy. The official service's handling
+of these cases has not been verified.
 
 ### Native schedules
 
@@ -152,10 +169,8 @@ path; they do not establish native timer support on other firmware.
 - DST policy currently skips nonexistent spring-forward times and runs only the
   first occurrence of an ambiguous fall-back time. Automated tests cover this
   policy; matching cloud behavior has not been established.
-- One-time jobs are consumed when evaluated as due, including when dispatch
-  subsequently fails (see Missed runs). Older and imported one-time jobs without
-  a saved year can still match in a later year after downtime. Check their dates
-  before enabling them.
+- Older and imported one-time jobs without a saved year can still match in a
+  later year after downtime. Check their dates before enabling them.
 - Test create/edit/delete through the actual app, disabled/missing native timers,
   robot reboot, server/container restart, offline/reconnect, and busy/DND refusal.
 - B01 and other scheduling protocols require separate model validation.
